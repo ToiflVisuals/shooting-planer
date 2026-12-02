@@ -5826,7 +5826,13 @@
     }
     const sb = await syncApi("/git/blobs", { method:"POST", body:{ content:local.json, encoding:"utf-8" } });
     entries.push({ path:"state.json", mode:"100644", type:"blob", sha:sb.sha });
-    const newTree = await syncApi("/git/trees", { method:"POST", body:{ base_tree:tree.treeSha, tree:entries } });
+    /* In Paketen zu je 20 Dateien zusammenbauen - GitHub bricht bei sehr vielen neuen
+       Bildern auf einmal sonst mit einer Zeitüberschreitung ab. */
+    let baseTree = tree.treeSha, newTree = null;
+    for(let k = 0; k < entries.length; k += 20){
+      newTree = await syncApi("/git/trees", { method:"POST", body:{ base_tree:baseTree, tree:entries.slice(k, k + 20) } });
+      baseTree = newTree.sha;
+    }
     const commit = await syncApi("/git/commits", { method:"POST", body:{
       message: "Stand vom " + syncDevice() + " · " + new Date().toLocaleString("de-DE"), tree:newTree.sha, parents:[head] } });
     await syncApi("/git/refs/heads/" + syncCfg.branch, { method:"PATCH", body:{ sha:commit.sha, force:false } });
