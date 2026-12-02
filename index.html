@@ -1621,37 +1621,130 @@
   const STORE_NAME = "state";
   let db;
 
+  /* Speicher-Aufbau (ab Version 3):
+       "state"  -> ein Eintrag "app" mit allen Texten/Listen/Einstellungen; Bilder darin nur
+                   als Verweis "tvmedia:<hash>"
+       "media"  -> jedes Bild/Video genau EINMAL, Schlüssel = <hash>
+     Vorher wurde bei jeder Änderung der komplette Zustand inkl. aller Bilder (hunderte MB)
+     am Stück geschrieben - das ist langsam und wird von Browsern ab einer gewissen Größe
+     abgelehnt. Im Arbeitsspeicher und im Backup bleibt alles wie gehabt (Bilder als data:-URL);
+     alte Speicherstände ohne Verweise werden beim Laden ganz normal gelesen. */
+  const MEDIA_STORE = "media";
+  const MEDIA_MIN = 1500;
+  let idbMediaKnown = null;           // Schlüssel der bereits gespeicherten Bilder
+  let saveChain = Promise.resolve();  // Speichervorgänge laufen nacheinander, nie gleichzeitig
+
   function openDB(){
     return new Promise((resolve, reject)=>{
-      const req = indexedDB.open(DB_NAME, 2);
+      const req = indexedDB.open(DB_NAME, 3);
       req.onupgradeneeded = (e)=>{
         const d = e.target.result;
         if(!d.objectStoreNames.contains(STORE_NAME)) d.createObjectStore(STORE_NAME);
+        if(!d.objectStoreNames.contains(MEDIA_STORE)) d.createObjectStore(MEDIA_STORE);
       };
       req.onsuccess = (e)=>{ db = e.target.result; resolve(db); };
       req.onerror = (e)=> reject(e);
     });
   }
-  function loadState(){
+  function idbTx(stores, mode, fn){
     return new Promise((resolve, reject)=>{
+      const tx = db.transaction(stores, mode);
+      let out;
+      try{ out = fn(tx); }catch(err){ reject(err); return; }
+      tx.oncomplete = ()=> resolve(out);
+      tx.onerror = tx.onabort = ()=> reject(tx.error || new Error("Speichern fehlgeschlagen"));
+    });
+  }
+  function idbMediaKeys(){
+    return new Promise((resolve)=>{
+      const tx = db.transaction(MEDIA_STORE, "readonly");
+      const r = tx.objectStore(MEDIA_STORE).getAllKeys();
+      r.onsuccess = ()=> resolve(new Set(r.result));
+      r.onerror = ()=> resolve(new Set());
+    });
+  }
+  function collectRefs(v, prefix, out){
+    if(typeof v === "string"){ if(v.startsWith(prefix)) out.add(v.slice(prefix.length)); }
+    else if(Array.isArray(v)) v.forEach(x=> collectRefs(x, prefix, out));
+    else if(v && typeof v === "object") Object.keys(v).forEach(k=> collectRefs(v[k], prefix, out));
+    return out;
+  }
+  function mapStrings(v, fn){
+    if(typeof v === "string") return fn(v);
+    if(Array.isArray(v)) return v.map(x=> mapStrings(x, fn));
+    if(v && typeof v === "object"){ const o = {}; for(const k of Object.keys(v)) o[k] = mapStrings(v[k], fn); return o; }
+    return v;
+  }
+  async function mediaKey(str){
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(buf)).map(b=> b.toString(16).padStart(2,"0")).join("").slice(0, 40);
+  }
+  /* Gleicher Schlüssel wie bei der Synchronisierung -> jedes Bild wird nur einmal berechnet. */
+  async function mediaKeyCached(str){
+    if(typeof syncMediaHash === "function" && typeof syncHashCache !== "undefined" && syncHashCache) return syncMediaHash(str);
+    return mediaKey(str);
+  }
+
+  async function loadState(){
+    const doc = await new Promise((resolve, reject)=>{
       const tx = db.transaction(STORE_NAME, "readonly");
       const req = tx.objectStore(STORE_NAME).get("app");
       req.onsuccess = ()=> resolve(req.result || null);
       req.onerror = (e)=> reject(e);
     });
+    idbMediaKnown = await idbMediaKeys();
+    if(!doc) return null;
+    const need = collectRefs(doc, "tvmedia:", new Set());
+    const found = new Map();
+    if(need.size){
+      await idbTx(MEDIA_STORE, "readonly", (tx)=>{
+        const st = tx.objectStore(MEDIA_STORE);
+        need.forEach(k=>{
+          const r = st.get(k);
+          r.onsuccess = ()=>{ if(typeof r.result === "string"){ found.set(k, r.result); try{ syncHashCache.set(r.result, k); }catch(e){} } };
+        });
+      }).catch(err=> console.error("Bilder konnten nicht gelesen werden:", err));
+    }
+    /* Aufräumen: Bilder, auf die nichts mehr verweist (gelöscht), wieder freigeben. */
+    const orphans = Array.from(idbMediaKnown).filter(k=> !need.has(k));
+    if(orphans.length){
+      idbTx(MEDIA_STORE, "readwrite", (tx)=>{ const st = tx.objectStore(MEDIA_STORE); orphans.forEach(k=> st.delete(k)); })
+        .then(()=> orphans.forEach(k=> idbMediaKnown.delete(k))).catch(()=>{});
+    }
+    return need.size ? mapStrings(doc, (s)=> s.startsWith("tvmedia:") ? (found.get(s.slice(8)) || "") : s) : doc;
+  }
+
+  async function saveStateNow(){
+    if(!idbMediaKnown) idbMediaKnown = await idbMediaKeys();
+    const newMedia = new Map();
+    async function pack(v){
+      if(typeof v === "string"){
+        if(v.length > MEDIA_MIN && v.startsWith("data:")){
+          const k = await mediaKeyCached(v);
+          if(!idbMediaKnown.has(k)) newMedia.set(k, v);
+          return "tvmedia:" + k;
+        }
+        return v;
+      }
+      if(Array.isArray(v)){ const o = []; for(const x of v) o.push(await pack(x)); return o; }
+      if(v && typeof v === "object"){ const o = {}; for(const k of Object.keys(v)) o[k] = await pack(v[k]); return o; }
+      return v;
+    }
+    const doc = await pack(state);
+    /* Neue Bilder zuerst in kleinen Paketen sichern, danach den (kleinen) Datenstand. */
+    const entries = Array.from(newMedia.entries());
+    for(let i = 0; i < entries.length; i += 8){
+      const part = entries.slice(i, i + 8);
+      await idbTx(MEDIA_STORE, "readwrite", (tx)=>{ const st = tx.objectStore(MEDIA_STORE); part.forEach(([k, v])=> st.put(v, k)); });
+      part.forEach(([k])=> idbMediaKnown.add(k));
+    }
+    await idbTx(STORE_NAME, "readwrite", (tx)=>{ tx.objectStore(STORE_NAME).put(doc, "app"); });
   }
   function saveState(){
     try{ syncNoteChange(); }catch(e){}
-    return new Promise((resolve, reject)=>{
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      /* IndexedDB klont den übergebenen Wert bereits selbst (structured clone), sobald put()
-         aufgerufen wird - ein zusätzlicher JSON.parse(JSON.stringify(state)) davor war reine
-         doppelte Arbeit (zweimal den kompletten Zustand inkl. aller Bilder/Videos als Base64
-         durchlaufen) und blockierte den Hauptthread unnötig lange bei jedem Speichern. */
-      const req = tx.objectStore(STORE_NAME).put(state, "app");
-      req.onsuccess = ()=> resolve();
-      req.onerror = (e)=> reject(e);
-    });
+    const run = saveChain.then(saveStateNow);
+    saveChain = run.catch((err)=> console.error("Speichern fehlgeschlagen:", err));
+    return run;
   }
 
   /* saveState() schreibt den KOMPLETTEN Zustand (inkl. aller Bilder/Videos als Base64) in
@@ -5665,7 +5758,10 @@
      gleichzeitig geändert, fragt die App, welcher Stand gelten soll.
      Zugangsdaten (Token) liegen nur auf dem jeweiligen Gerät und nie im Backup. */
   var SYNC_KEY = "tv-sync";
-  var SYNC_LOCAL_KEYS = ["view", "currentProjectId", "homeSearch"]; // bleibt pro Gerät
+  /* Reine Ansichts-Zustände (offene Seite, Suchtext, Filter, angezeigter Kalendermonat)
+     bleiben pro Gerät und zählen nicht als Datenänderung. */
+  var SYNC_LOCAL_KEYS = ["view", "currentProjectId", "homeSearch", "homeFilter", "homeSettingFilter",
+    "calYear", "calMonth", "calSelectedDate", "allModelsSearch", "locationsLibSearch"];
   var SYNC_MEDIA_MIN = 1500;                // kürzere data:-Werte bleiben in state.json
   var SYNC_MEDIA_MAX = 45 * 1024 * 1024;    // GitHub erlaubt max. 100 MB pro Datei
   var syncHashCache = new Map();
@@ -5679,6 +5775,8 @@
   function syncDevice(){ return /iPhone|iPad|Android/i.test(navigator.userAgent) ? "Handy" : "Computer"; }
 
   function setSyncStatus(kind, text){
+    /* Solange noch Fotos nachgeladen werden, nicht "Synchronisiert" anzeigen. */
+    if(kind === "ok" && syncFilling){ kind = "busy"; text = syncFillText; }
     syncState = { kind, text: text || "" };
     const dot = document.getElementById("sync-dot");
     const labels = { off:"Nicht verbunden", ok:"Synchronisiert", pending:"Änderungen werden gleich übertragen…",
@@ -5706,10 +5804,23 @@
     const base = syncCfg.api || "https://api.github.com";
     const headers = { "Authorization": "Bearer " + syncCfg.token, "Accept": opts.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
     if(opts.body) headers["Content-Type"] = "application/json";
-    const res = await fetch(base + "/repos/" + syncCfg.repo + path, {
-      method: opts.method || "GET", headers, cache: "no-store",
-      body: opts.body ? JSON.stringify(opts.body) : undefined
-    });
+    /* Zeitgrenze: hängt eine Verbindung (z.B. schlechter Empfang), wird abgebrochen
+       und später neu versucht, statt ewig zu warten. */
+    const ctrl = new AbortController();
+    const limit = opts.timeout || (opts.body ? 180000 : 90000);
+    const timer = setTimeout(()=> ctrl.abort(), limit);
+    let res;
+    try{
+      res = await fetch(base + "/repos/" + syncCfg.repo + path, {
+        method: opts.method || "GET", headers, cache: "no-store", signal: ctrl.signal,
+        body: opts.body ? JSON.stringify(opts.body) : undefined
+      });
+      if(opts.raw && res.ok){ const txt = await res.text(); clearTimeout(timer); return txt; }
+    } catch(e){
+      clearTimeout(timer);
+      throw new Error(e && e.name === "AbortError" ? "Zeitüberschreitung – Verbindung zu langsam" : "Keine Verbindung zu GitHub");
+    }
+    clearTimeout(timer);
     if(!res.ok){
       const t = await res.text().catch(()=> "");
       const err = new Error(res.status === 401 ? "Token ungültig oder abgelaufen"
@@ -5744,14 +5855,16 @@
       }
       if(Array.isArray(v)){ const out = []; for(const x of v) out.push(await walk(x)); return out; }
       if(v && typeof v === "object"){
+        /* Schlüssel sortiert ausgeben: gleiche Daten ergeben so immer exakt denselben
+           Text - egal in welcher Reihenfolge die Felder im Speicher stehen. */
         const out = {};
-        for(const k of Object.keys(v)){ if(v[k] !== undefined && typeof v[k] !== "function") out[k] = await walk(v[k]); }
+        for(const k of Object.keys(v).sort()){ if(v[k] !== undefined && typeof v[k] !== "function") out[k] = await walk(v[k]); }
         return out;
       }
       return v;
     }
     const copy = {};
-    for(const k of Object.keys(state)){ if(!SYNC_LOCAL_KEYS.includes(k) && state[k] !== undefined) copy[k] = await walk(state[k]); }
+    for(const k of Object.keys(state).sort()){ if(!SYNC_LOCAL_KEYS.includes(k) && state[k] !== undefined) copy[k] = await walk(state[k]); }
     const json = JSON.stringify(copy);
     return { json, media, hash: await syncSha256(json) };
   }
@@ -5771,28 +5884,14 @@
     return syncTree;
   }
 
-  /* Stand aus GitHub übernehmen (fehlende Bilder werden nachgeladen). */
+  /* Stand aus GitHub übernehmen. Texte, Models, Projekte und Einstellungen erscheinen
+     SOFORT; Bilder, die auf diesem Gerät noch fehlen, bleiben vorerst als Verweis
+     ("ghmedia:…") stehen und werden danach im Hintergrund nachgeladen (syncFillMissing).
+     Ein Verweis wird beim Hochladen unverändert weitergegeben - halb geladene Geräte
+     können also gefahrlos weiterarbeiten und synchronisieren. */
   async function syncApplyRemote(remote, tree, localMedia){
-    const need = new Set();
-    (function collect(v){
-      if(typeof v === "string"){ if(v.startsWith("ghmedia:")) need.add(v.slice(8)); }
-      else if(Array.isArray(v)) v.forEach(collect);
-      else if(v && typeof v === "object") Object.values(v).forEach(collect);
-    })(remote);
-    const resolved = new Map();
-    const queue = Array.from(need).filter(h=> !localMedia.has(h) && tree.paths.has("media/" + h));
-    const total = queue.length; let done = 0;
-    async function worker(){
-      while(queue.length){
-        const h = queue.shift();
-        try{ const data = await syncApi("/git/blobs/" + tree.paths.get("media/" + h), { raw:true }); resolved.set(h, data); syncHashCache.set(data, h); }
-        catch(e){ console.warn("Bild konnte nicht geladen werden:", h, e); }
-        done++; setSyncStatus("busy", "Lade Bilder " + done + "/" + total);
-      }
-    }
-    await Promise.all([worker(), worker(), worker(), worker()]);
     const fill = (v)=>{
-      if(typeof v === "string") return v.startsWith("ghmedia:") ? (localMedia.get(v.slice(8)) || resolved.get(v.slice(8)) || "") : v;
+      if(typeof v === "string") return v.startsWith("ghmedia:") ? (localMedia.get(v.slice(8)) || v) : v;
       if(Array.isArray(v)) return v.map(fill);
       if(v && typeof v === "object"){ const o = {}; for(const k of Object.keys(v)) o[k] = fill(v[k]); return o; }
       return v;
@@ -5810,6 +5909,89 @@
     try{ await saveState(); } finally { syncSuppress = false; }
     applyTheme();
     render();
+  }
+
+  /* Fehlende Bilder im Hintergrund nachladen. Jedes Bild wird sofort lokal gespeichert,
+     d.h. wird die App zwischendurch geschlossen, geht es beim nächsten Öffnen dort weiter. */
+  var syncFilling = false, syncFillText = "", syncFillRetry = null;
+  function syncDbg(){ try{ if(localStorage.getItem("tv-debug")) console.log.apply(console, ["[sync]"].concat([].slice.call(arguments))); }catch(e){} }
+  /* Profilfotos und Cover zuerst (die sieht man sofort), danach alle übrigen Bilder. */
+  var SYNC_PRIORITY_KEYS = ["photo", "customCover", "cover", "thumb", "coverImage"];
+  function syncMissingRefs(){
+    const first = new Set(), rest = new Set();
+    (function collect(v, key){
+      if(typeof v === "string"){ if(v.startsWith("ghmedia:")) (SYNC_PRIORITY_KEYS.includes(key) ? first : rest).add(v.slice(8)); }
+      else if(Array.isArray(v)) v.forEach(x=> collect(x, key));
+      else if(v && typeof v === "object") Object.keys(v).forEach(k=> collect(v[k], k));
+    })(state, "");
+    first.forEach(h=> rest.delete(h));
+    return Array.from(first).concat(Array.from(rest));
+  }
+  function syncReplaceRefs(found){
+    (function walk(obj){
+      const keys = Array.isArray(obj) ? obj.keys() : Object.keys(obj);
+      for(const k of keys){
+        const v = obj[k];
+        if(typeof v === "string"){ if(v.startsWith("ghmedia:") && found.has(v.slice(8))) obj[k] = found.get(v.slice(8)); }
+        else if(v && typeof v === "object") walk(v);
+      }
+    })(state);
+  }
+  function syncUserIsTyping(){
+    const a = document.activeElement;
+    return !!(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable));
+  }
+  async function syncFillMissing(){
+    if(syncFilling || !syncEnabled() || !navigator.onLine) return;
+    const missing = syncMissingRefs();
+    if(!missing.length) return;
+    syncFilling = true;
+    clearTimeout(syncFillRetry);
+    let loadedCount = 0;
+    try{
+      const tree = (syncTree && syncTreeHead === syncCfg.head) ? syncTree : await syncLoadTree(syncCfg.head);
+      const queue = missing.filter(h=> tree.paths.has("media/" + h));
+      const total = queue.length; let done = 0;
+      syncFillText = "Lade Fotos 0/" + total;
+      let batch = new Map(), lastFlush = Date.now();
+      const flush = async ()=>{
+        if(!batch.size) return;
+        syncDbg("flush start", batch.size); syncReplaceRefs(batch); batch = new Map(); lastFlush = Date.now(); syncDbg("replaced");
+        syncSuppress = true;
+        try{ await saveState(); } finally { syncSuppress = false; }
+        syncDbg("saved");
+        if(!syncUserIsTyping()) render();
+        syncDbg("rendered");
+      };
+      async function worker(){
+        while(queue.length){
+          const h = queue.shift();
+          try{
+            syncDbg("get", h.slice(0,6));
+            const data = await syncApi("/git/blobs/" + tree.paths.get("media/" + h), { raw:true });
+            syncDbg("got", h.slice(0,6), data.length);
+            syncHashCache.set(data, h); batch.set(h, data); loadedCount++;
+          } catch(e){ console.warn("Bild konnte nicht geladen werden:", h, e.message); }
+          done++;
+          syncFillText = "Lade Fotos " + done + "/" + total;
+          if(!syncBusy) setSyncStatus("busy", syncFillText);
+          if(batch.size >= 8 || Date.now() - lastFlush > 4000) await flush();
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      await flush();
+    } catch(err){
+      console.error("Fotos nachladen fehlgeschlagen:", err);
+    } finally {
+      syncFilling = false;
+      /* Fehlt noch etwas (Abbruch, Zeitüberschreitung), automatisch erneut ansetzen:
+         schnell, wenn es vorangeht, sonst nach einer Minute. */
+      const left = syncMissingRefs().length;
+      if(left){
+        if(!syncBusy) setSyncStatus("busy", "Noch " + left + " Fotos ausstehend");
+        syncFillRetry = setTimeout(syncFillMissing, loadedCount ? 3000 : 60000);
+      } else if(!syncBusy) setSyncStatus("ok");
+    }
   }
 
   async function syncPush(head, local){
@@ -5891,6 +6073,7 @@
     } finally {
       syncBusy = false;
       if(syncAgain){ syncAgain = false; setTimeout(()=> syncRun(), 800); }
+      else if(syncState.kind === "ok") setTimeout(syncFillMissing, 300);   // noch fehlende Fotos nachladen
     }
   }
 

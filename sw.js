@@ -5,7 +5,7 @@
    angefasst.
    Strategie "Netz zuerst": Mit Internet kommt immer die neueste Version, ohne Internet
    die zuletzt gespeicherte. */
-const CACHE = "shootingplaner-v81";
+const CACHE = "shootingplaner-v82";
 const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png"];
 
 self.addEventListener("install", (e)=>{
